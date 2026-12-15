@@ -38,16 +38,14 @@ API
 ---
 """
 
-from collections.abc import Callable, Collection
+from collections.abc import Collection
 from typing import Any
-
-from wrapt import wrap_function_wrapper
 
 from opentelemetry.instrumentation.genai.anthropic.version import __version__
 from opentelemetry.instrumentation.instrumentor import BaseInstrumentor
-from opentelemetry.instrumentation.utils import unwrap
 from opentelemetry.util.genai.completion_hook import load_completion_hook
 from opentelemetry.util.genai.handler import TelemetryHandler
+from opentelemetry.util.genai.patch import Patcher
 
 from .package import _instruments
 from .patch import (
@@ -117,41 +115,13 @@ class AnthropicInstrumentor(BaseInstrumentor):
 
     # Class-level, since BaseInstrumentor is a singleton whose __init__ re-runs
     # on every AnthropicInstrumentor() call.
-    _wrappers: dict[
-        Callable[[TelemetryHandler], Callable[..., Any]], Callable[..., Any]
-    ] = {}
+    _patcher: Patcher = Patcher()
 
     def __init__(self) -> None:
         super().__init__()
         self._tracer = None
         self._logger = None
         self._meter = None
-        self._parse_supported = _is_parse_supported()
-        self._beta_messages_supported = _is_beta_messages_supported()
-        self._beta_parse_supported = _is_beta_parse_supported()
-
-    def _active(
-        self, factory: Callable[[TelemetryHandler], Callable[..., Any]]
-    ) -> Callable[..., Any]:
-        """Look up the current wrapper for ``factory`` at call time.
-
-        The SDK caches ``with_raw_response`` and ``with_streaming_response``
-        per client together with the wrapped method, so a patched method can
-        outlive ``uninstrument()`` and see a later ``instrument()``.
-        """
-
-        def wrapped_if_active(
-            wrapped: Callable[..., Any],
-            instance: Any,
-            args: tuple[Any, ...],
-            kwargs: dict[str, Any],
-        ) -> Any:
-            wrapper = self._wrappers.get(factory)
-            if wrapper is None:
-                return wrapped(*args, **kwargs)
-            return wrapper(wrapped, instance, args, kwargs)
-
-        return wrapped_if_active
 
     # pylint: disable=no-self-use
     def instrumentation_dependencies(self) -> Collection[str]:
@@ -166,14 +136,9 @@ class AnthropicInstrumentor(BaseInstrumentor):
                 - meter_provider: MeterProvider instance
                 - logger_provider: LoggerProvider instance
         """
-        # Get providers from kwargs
         tracer_provider = kwargs.get("tracer_provider")
         meter_provider = kwargs.get("meter_provider")
         logger_provider = kwargs.get("logger_provider")
-
-        self._parse_supported = _is_parse_supported()
-        self._beta_messages_supported = _is_beta_messages_supported()
-        self._beta_parse_supported = _is_beta_parse_supported()
 
         handler = TelemetryHandler(
             tracer_provider=tracer_provider,
@@ -185,94 +150,89 @@ class AnthropicInstrumentor(BaseInstrumentor):
             instrumentation_scope_version=__version__,
             content_capturing_mode=kwargs.get("content_capturing_mode"),
         )
-        self._wrappers = {
-            factory: factory(handler)
-            for factory in (
-                messages_create,
-                async_messages_create,
-                messages_stream,
-                async_messages_stream,
-            )
-        }
+        sync_create = messages_create(handler)
+        async_create = async_messages_create(handler)
+        sync_stream = messages_stream(handler)
+        async_stream = async_messages_stream(handler)
 
-        wrap_function_wrapper(
+        self._patcher.patch(
             "anthropic.resources.messages",
             "Messages.create",
-            self._active(messages_create),
+            sync_create,
         )
-        wrap_function_wrapper(
+        self._patcher.patch(
             "anthropic.resources.messages",
             "AsyncMessages.create",
-            self._active(async_messages_create),
+            async_create,
         )
-        wrap_function_wrapper(
+        self._patcher.patch(
             "anthropic.resources.messages",
             "Messages.stream",
-            self._active(messages_stream),
+            sync_stream,
         )
-        wrap_function_wrapper(
+        self._patcher.patch(
             "anthropic.resources.messages",
             "AsyncMessages.stream",
-            self._active(async_messages_stream),
+            async_stream,
         )
-        wrap_function_wrapper(
+        self._patcher.patch(
             "anthropic._response",
             "ResponseContextManager.__exit__",
             response_context_manager_exit,
         )
-        wrap_function_wrapper(
+        self._patcher.patch(
             "anthropic._response",
             "AsyncResponseContextManager.__aexit__",
             async_response_context_manager_exit,
         )
 
-        if self._beta_messages_supported:
-            wrap_function_wrapper(
+        if _is_beta_messages_supported():
+            self._patcher.patch(
                 "anthropic.resources.beta.messages",
                 "Messages.create",
-                self._active(messages_create),
+                sync_create,
             )
-            wrap_function_wrapper(
+            self._patcher.patch(
                 "anthropic.resources.beta.messages",
                 "AsyncMessages.create",
-                self._active(async_messages_create),
+                async_create,
             )
-            wrap_function_wrapper(
+            self._patcher.patch(
                 "anthropic.resources.beta.messages",
                 "Messages.stream",
-                self._active(messages_stream),
+                sync_stream,
             )
-            wrap_function_wrapper(
+            self._patcher.patch(
                 "anthropic.resources.beta.messages",
                 "AsyncMessages.stream",
-                self._active(async_messages_stream),
+                async_stream,
             )
-            if self._beta_parse_supported:
-                wrap_function_wrapper(
+            if _is_beta_parse_supported():
+                self._patcher.patch(
                     "anthropic.resources.beta.messages",
                     "Messages.parse",
-                    self._active(messages_create),
+                    sync_create,
                 )
-                wrap_function_wrapper(
+                self._patcher.patch(
                     "anthropic.resources.beta.messages",
                     "AsyncMessages.parse",
-                    self._active(async_messages_create),
+                    async_create,
                 )
 
         # parse() wraps create() internally in the Anthropic SDK and returns a
         # parsed message whose telemetry-relevant fields match Message, so the
         # existing create() wrappers handle it correctly. It was added in a
         # newer SDK release, so only wrap it when present.
-        if self._parse_supported:
-            wrap_function_wrapper(
+        if _is_parse_supported():
+            self._patcher.patch(
                 "anthropic.resources.messages",
                 "Messages.parse",
-                self._active(messages_create),
+                sync_create,
             )
-            wrap_function_wrapper(
+            self._patcher.patch(
                 "anthropic.resources.messages",
                 "AsyncMessages.parse",
-                self._active(async_messages_create),
+                async_create,
             )
 
     def _uninstrument(self, **kwargs: Any) -> None:
@@ -280,38 +240,4 @@ class AnthropicInstrumentor(BaseInstrumentor):
 
         This removes all patches applied during instrumentation.
         """
-        self._wrappers = {}
-
-        from anthropic._response import (  # pylint: disable=import-outside-toplevel
-            AsyncResponseContextManager,
-            ResponseContextManager,
-        )
-        from anthropic.resources.messages import (  # pylint: disable=import-outside-toplevel
-            AsyncMessages,
-            Messages,
-        )
-
-        unwrap(Messages, "create")
-        unwrap(AsyncMessages, "create")
-        unwrap(Messages, "stream")
-        unwrap(AsyncMessages, "stream")
-        unwrap(ResponseContextManager, "__exit__")
-        unwrap(AsyncResponseContextManager, "__aexit__")
-        if self._beta_messages_supported:
-            from anthropic.resources.beta.messages import (  # pylint: disable=import-outside-toplevel
-                AsyncMessages as AsyncBetaMessages,
-            )
-            from anthropic.resources.beta.messages import (
-                Messages as BetaMessages,
-            )
-
-            unwrap(BetaMessages, "create")
-            unwrap(AsyncBetaMessages, "create")
-            unwrap(BetaMessages, "stream")
-            unwrap(AsyncBetaMessages, "stream")
-            if self._beta_parse_supported:
-                unwrap(BetaMessages, "parse")
-                unwrap(AsyncBetaMessages, "parse")
-        if self._parse_supported:
-            unwrap(Messages, "parse")
-            unwrap(AsyncMessages, "parse")
+        self._patcher.unpatch()
